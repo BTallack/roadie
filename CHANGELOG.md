@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.2 (19 December 2026)
+
+Fixes for what happens when Music Assistant goes quiet, restarts or updates. Checked against
+Music Assistant 2.11.1.
+
+- Keys no longer freeze on an old song and state when the connection goes silent. Roadie
+  noticed, but never actually reconnected.
+- A room joined to one playing something outside Music Assistant (a TV, say) shows that,
+  instead of the old queue.
+- Cover art that fails to load is tried again after 30 seconds instead of staying blank.
+- The Favourite heart follows changes made in Music Assistant or anywhere else.
+- Changes that arrive while Roadie is still connecting are no longer lost.
+- Playlist, station, album and artist keys pick up new names and artwork after a reconnect.
+- The small green tick stays for its full 0.8 seconds on keys that change when pressed.
+- Reconnecting is quicker after a failed sign-in or when the computer wakes.
+- Pickers show proper service names ("Apple Music") after Music Assistant restarts.
+- Help text in the settings panels is easier to read.
+- Elgato's toolkit updated to 3.0.8, which clears the known dependency warnings.
+
 ## 0.4.1 (12 November 2026)
 
 - "Find on my network" now asks on every network connection. It used to send every question

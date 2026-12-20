@@ -18,13 +18,18 @@ import { PlayerAction, type KeyContext } from "./base";
 export class FavouriteAction extends PlayerAction {
 	/** Library records by URI, for the favourite flag; refreshed when the library changes. */
 	private items = new Map<string, Promise<MediaItem | undefined>>();
+	private refresh?: NodeJS.Timeout;
 
 	constructor() {
 		super();
-		session.on("library", (uri: string | undefined) => {
-			if (uri) this.items.delete(uri);
-			else this.items.clear();
-			this.redrawAll();
+		session.on("library", () => {
+			// At most twice a second: a library sync can announce hundreds of changes.
+			this.refresh ??= setTimeout(() => {
+				this.refresh = undefined;
+				// Not by URI: the server names the library's copy, the queue the streaming service's.
+				this.items.clear();
+				this.redrawAll();
+			}, 500);
 		});
 	}
 

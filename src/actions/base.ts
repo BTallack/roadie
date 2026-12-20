@@ -35,7 +35,7 @@ export type KeyContext<T extends PlayerSettings> = {
 type Source<T extends PlayerSettings> = { action: Action<T>; payload: { settings: T } };
 
 /** What goes out to one key or dial, so updates can be deduplicated and rate-limited. */
-type Outbox = { sent?: string; want?: string; push?: () => Promise<void>; sentAt: number; timer?: NodeJS.Timeout };
+type Outbox = { sent?: string; want?: string; push?: () => Promise<void>; sentAt: number; timer?: NodeJS.Timeout; tickUntil?: number };
 
 /**
  * Shared by every key: remembers each visible key's settings, redraws when the session
@@ -61,6 +61,8 @@ export abstract class PlayerAction<T extends PlayerSettings = PlayerSettings> ex
 	private readonly volumeTimers = new Map<string, NodeJS.Timeout>();
 	/** The frame rate while any key scrolls text. */
 	private static readonly FRAME_MS = 250;
+	/** How long the success tick stays on a key. */
+	private static readonly TICK_MS = 800;
 	/** Elgato allows ten updates a second per key or dial. */
 	private static readonly MIN_GAP_MS = 100;
 
@@ -213,9 +215,10 @@ export abstract class PlayerAction<T extends PlayerSettings = PlayerSettings> ex
 	protected setImage(action: Action<T>, image: string, badge = true): void {
 		if (!action.isKey()) return;
 		const shown = session.connected || !badge ? image : withOffline(image);
-		this.send(action.id, shown, async () => {
+		const face = Date.now() < (this.outbox.get(action.id)?.tickUntil ?? 0) ? withTick(shown) : shown;
+		this.send(action.id, face, async () => {
 			this.lastImage.set(action.id, shown);
-			await action.setImage(shown);
+			await action.setImage(face);
 		});
 	}
 
@@ -268,14 +271,18 @@ export abstract class PlayerAction<T extends PlayerSettings = PlayerSettings> ex
 		}
 		const image = this.lastImage.get(action.id);
 		if (image && action.isKey() && !action.isInMultiAction()) {
-			// The tick goes out at once; marking it as sent makes the next redraw replace it.
+			// The tick goes out at once, and stays on whatever is drawn until its time is up.
+			const ticked = withTick(image);
 			const box = this.outbox.get(action.id);
 			if (box) {
-				box.sent = "tick";
+				box.sent = ticked;
 				box.sentAt = Date.now();
+				box.tickUntil = Date.now() + PlayerAction.TICK_MS;
 			}
-			await action.setImage(withTick(image)).catch(() => undefined);
-			setTimeout(() => void this.redraw(action.id), 800);
+			await action.setImage(ticked).catch(() => undefined);
+			// A drawing already waiting its turn has no tick on it: replace it.
+			void this.redraw(action.id);
+			setTimeout(() => void this.redraw(action.id), PlayerAction.TICK_MS + 20);
 		}
 		return true;
 	}

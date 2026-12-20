@@ -154,7 +154,6 @@ export class Connection extends EventEmitter {
 	}
 
 	close(): void {
-		this.dispose();
 		this.closed("closed");
 	}
 

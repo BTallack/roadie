@@ -56,6 +56,7 @@ export abstract class MediaAction extends PlayerAction<MediaSettings> {
 		// An item edited or removed in Music Assistant: look it up again.
 		session.on("library", (uri: string | undefined) => {
 			if (uri) this.items.delete(uri);
+			else this.items.clear();
 			this.redrawAll();
 		});
 	}

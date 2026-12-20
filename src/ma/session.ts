@@ -116,6 +116,7 @@ export class Session extends EventEmitter {
 
 	private start(): void {
 		const generation = ++this.generation;
+		this.attempt = 0;
 		this.state = "connecting";
 		this.emit("change");
 		void this.connect(generation);
@@ -139,13 +140,13 @@ export class Session extends EventEmitter {
 			this.serverInfo = await fetchServerInfo(base);
 			if (generation !== this.generation) return;
 			connection = new Connection(base, this.token, this.log);
+			// Changes that arrive while the first load is under way are applied after it, so an
+			// older answer can't undo them.
+			const early: MassEvent[] = [];
 			connection.on("event", (event: MassEvent) => {
-				if (generation === this.generation) this.handleEvent(event);
-			});
-			connection.on("close", (reason: string) => {
 				if (generation !== this.generation) return;
-				this.log.warn(`connection closed: ${reason}`);
-				this.dropped(generation, reason);
+				if (this.state === "live") this.handleEvent(event);
+				else early.push(event);
 			});
 			await connection.open();
 			if (generation !== this.generation) return void connection.close();
@@ -153,11 +154,21 @@ export class Session extends EventEmitter {
 			this.user = connection.user;
 			await this.loadState(connection);
 			if (generation !== this.generation) return;
+			if (!connection.connected) throw new MusicAssistantError("connection closed");
+			// Only now: a close before this point already fails the load above.
+			connection.on("close", (reason: string) => {
+				if (generation !== this.generation) return;
+				this.log.warn(`connection closed: ${reason}`);
+				this.dropped(generation, reason);
+			});
 			this.attempt = 0;
 			this.missedBeats = 0;
 			this.lastError = undefined;
 			this.state = "live";
 			this.heartbeat = setInterval(() => void this.beat(generation), 30_000);
+			for (const event of early) this.handleEvent(event);
+			// Library changes made while disconnected were never announced: look items up again.
+			this.emit("library");
 			this.emit("change");
 		} catch (error) {
 			// A socket that opened but whose state load failed would otherwise linger and
@@ -196,19 +207,23 @@ export class Session extends EventEmitter {
 	}
 
 	private async loadState(connection: Connection): Promise<void> {
-		const [players, queues, providers, time] = await Promise.all([
+		const [players, queues, time] = await Promise.all([
 			connection.command<Player[]>("players/all", { return_unavailable: true, return_disabled: false }),
 			connection.command<PlayerQueue[]>("player_queues/all"),
-			connection.command<Array<{ instance_id: string; name: string; type: string }>>("providers").catch(() => []),
 			connection.ping().catch(() => undefined),
+			this.loadProviders(connection),
 		]);
 		this.players.clear();
 		for (const player of players) this.players.set(player.player_id, player);
 		this.queues.clear();
 		for (const queue of queues) this.queues.set(queue.queue_id, queue);
-		this.providers.clear();
-		for (const provider of providers) this.providers.set(provider.instance_id, provider.name);
 		if (time) this.clockOffset = time - Date.now() / 1000;
+	}
+
+	/** Names only, for the pickers' group labels, so a failure keeps whatever was known. */
+	private async loadProviders(connection: Connection): Promise<void> {
+		const providers = await connection.command<Array<{ instance_id: string; name: string }>>("providers").catch(() => []);
+		for (const provider of providers) this.providers.set(provider.instance_id, provider.name);
 	}
 
 	private async beat(generation: number): Promise<void> {
@@ -248,10 +263,15 @@ export class Session extends EventEmitter {
 				}
 				break;
 			}
+			case "media_item_added":
 			case "media_item_updated":
 			case "media_item_deleted":
+			case "favorite_updated":
 				this.emit("library", id);
 				break;
+			case "providers_updated":
+				if (this.connection) void this.loadProviders(this.connection);
+				return;
 			case "core_state_updated":
 			case "application_shutdown":
 				break;
@@ -327,8 +347,8 @@ export class Session extends EventEmitter {
 	 */
 	queueFor(player: Player | undefined, depth = 0): PlayerQueue | undefined {
 		if (!player || depth > 4) return undefined;
-		if (player.synced_to && player.synced_to !== player.player_id) return this.queueFor(this.players.get(player.synced_to), depth + 1) ?? this.queues.get(player.synced_to);
-		if (player.active_group && player.active_group !== player.player_id) return this.queueFor(this.players.get(player.active_group), depth + 1) ?? this.queues.get(player.active_group);
+		if (player.synced_to && player.synced_to !== player.player_id) return this.queueFor(this.players.get(player.synced_to), depth + 1);
+		if (player.active_group && player.active_group !== player.player_id) return this.queueFor(this.players.get(player.active_group), depth + 1);
 		const queue = this.queues.get(player.active_source || player.player_id);
 		return queue?.active ? queue : undefined;
 	}
@@ -438,7 +458,8 @@ export class Session extends EventEmitter {
 		if (!pending) {
 			pending = fetchArtwork(url).catch((error) => {
 				this.log.warn(`artwork failed: ${error instanceof Error ? error.message : String(error)}`);
-				this.artworkCache.delete(url);
+				// Try again later, not on every redraw.
+				setTimeout(() => this.artworkCache.delete(url), 30_000);
 				return undefined;
 			});
 			this.artworkCache.set(url, pending);
@@ -452,7 +473,7 @@ export type Artwork = { data: Buffer; type: string };
 
 async function fetchArtwork(url: string): Promise<Artwork | undefined> {
 	const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-	if (!response.ok) return undefined;
+	if (!response.ok) throw new MusicAssistantError(`HTTP ${response.status}`);
 	// The type goes into a data URL inside the key's SVG, so only a plain image type will do.
 	const type = (response.headers.get("content-type") ?? "image/jpeg").split(";")[0].trim().toLowerCase();
 	if (!/^image\/[a-z0-9.+-]+$/.test(type)) return undefined;

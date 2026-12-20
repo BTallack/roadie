@@ -2,7 +2,7 @@
 // resolving a player's queue through sync leaders, playlist choices, and reconnecting.
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { after, before, test } from "node:test";
+import { after, afterEach, before, test } from "node:test";
 
 import { WebSocketServer, type WebSocket as ServerSocket } from "ws";
 
@@ -15,10 +15,17 @@ const queue = (id: string, extra: Record<string, unknown> = {}) => ({ queue_id: 
 let server: Server;
 const artistPages: Array<{ limit?: number; offset?: number }> = [];
 let base = "";
+/** Ways the fake server can misbehave, put back after every test. */
+const healthy = { artStatus: 200, silent: false, closeOnAuth: false, changeWhileLoading: false, providers: [{ instance_id: "spotify--1", name: "Spotify", type: "music" }, { instance_id: "apple--1", name: "Apple Music", type: "music" }, { instance_id: "tunein--1", name: "Tune-In Radio", type: "music" }] };
+const faults = { ...healthy };
 const sockets = new Set<ServerSocket>();
 
 before(async () => {
 	server = createServer((request, response) => {
+		if (request.url?.startsWith("/imageproxy/")) {
+			response.writeHead(faults.artStatus, { "content-type": "image/png" });
+			return response.end("png");
+		}
 		response.writeHead(request.url === "/info" ? 200 : 404, { "content-type": "application/json" });
 		response.end(JSON.stringify(INFO));
 	});
@@ -29,9 +36,11 @@ before(async () => {
 		socket.send(JSON.stringify(INFO));
 		socket.on("message", (data) => {
 			const { message_id, command, args } = JSON.parse(String(data));
+			if (faults.silent) return;
 			const send = (result: unknown) => socket.send(JSON.stringify({ message_id, result }));
 			switch (command) {
 				case "auth":
+					if (faults.closeOnAuth) return socket.close();
 					if (args.token !== "good") return socket.send(JSON.stringify({ message_id, error_code: 23, details: "Invalid or expired token" }));
 					return send({ authenticated: true, user: { username: "deck", role: "guest" } });
 				case "time":
@@ -39,9 +48,10 @@ before(async () => {
 				case "players/all":
 					return send([player("Office", { can_group_with: ["sonos"], group_members: ["Office", "Kitchen"] }), player("Kitchen", { synced_to: "Office", hide_in_ui: true, can_group_with: ["sonos"] }), player("Web", { private: true }), player("Everywhere", { type: "group", provider: "player_group", volume_level: null, group_volume: 30, supported_features: [], group_members: ["Office", "Kitchen", "Bath"] }), player("Bath", { can_group_with: ["sonos"] })]);
 				case "player_queues/all":
+					if (faults.changeWhileLoading) socket.send(JSON.stringify({ event: "player_updated", object_id: "Office", data: player("Office", { volume_level: 77 }) }));
 					return send([queue("Office", { state: "playing", sources: [{ uri: "library://playlist/17", name: "Mix" }], current_item: { queue_id: "Office", queue_item_id: "x", name: "Song", duration: 200 }, elapsed_time: 50, elapsed_time_last_updated: Date.now() / 1000 + 100 }), queue("Kitchen"), queue("Everywhere")]);
 				case "providers":
-					return send([{ instance_id: "spotify--1", name: "Spotify", type: "music" }, { instance_id: "apple--1", name: "Apple Music", type: "music" }, { instance_id: "tunein--1", name: "Tune-In Radio", type: "music" }]);
+					return send(faults.providers);
 				case "music/albums/library_items":
 					return send([{ name: "Rumours", uri: "library://album/3", provider: "library", artists: [{ name: "Fleetwood Mac" }], provider_mappings: [{ item_id: "x", provider_domain: "spotify", provider_instance: "spotify--1" }] }]);
 				case "music/artists/library_items": {
@@ -74,6 +84,8 @@ after(() => {
 	for (const socket of sockets) socket.terminate();
 	server.close();
 });
+
+afterEach(() => void Object.assign(faults, healthy));
 
 const quiet = { info: () => {}, warn: () => {} };
 
@@ -210,6 +222,108 @@ test("reconnects after the server drops the socket", async () => {
 	await until(() => session.state === "offline");
 	assert.equal(session.players.size, 5, "keeps the last state while offline");
 	await until(() => session.state === "live", 8000);
+	session.configure(undefined, undefined);
+});
+
+test("notices a server that stops answering, and reconnects", async (t) => {
+	const session = new Session(quiet);
+	t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+	// Real time still passes between ticks, for the sockets.
+	const turn = () => new Promise((resolve) => setImmediate(resolve));
+	const pass = async (ms: number) => {
+		for (let i = 0; i < ms; i += 1000) {
+			t.mock.timers.tick(1000);
+			for (let j = 0; j < 20; j++) await turn();
+		}
+	};
+	const reach = async (state: string) => {
+		for (let i = 0; i < 20_000 && session.state !== state; i++) await turn();
+		assert.equal(session.state, state);
+	};
+	session.configure(base, "good");
+	await reach("live");
+	faults.silent = true;
+	await pass(45_000);
+	assert.equal(session.state, "live", "one missed check isn't enough");
+	await pass(30_000);
+	assert.notEqual(session.state, "live", "two are");
+	faults.silent = false;
+	await pass(60_000);
+	await reach("live");
+	session.configure(undefined, undefined);
+});
+
+test("a joined room doesn't fall back to its leader's old queue", async () => {
+	const session = new Session(quiet);
+	session.configure(base, "good");
+	await until(() => session.state === "live");
+	for (const socket of sockets) socket.send(JSON.stringify({ event: "player_updated", object_id: "Office", data: player("Office", { active_source: "TV", playback_state: "playing" }) }));
+	await until(() => session.player("Office")?.active_source === "TV");
+	assert.equal(session.queueFor(session.player("Office")), undefined);
+	assert.equal(session.queueFor(session.player("Kitchen")), undefined);
+	session.configure(undefined, undefined);
+});
+
+test("artwork that failed is tried again later, not on every redraw", async (t) => {
+	const session = new Session(quiet);
+	session.configure(base, "good");
+	await until(() => session.state === "live");
+	const item = { image: { type: "thumb", path: "p", provider: "x", proxy_id: "ab" } };
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	faults.artStatus = 500;
+	assert.equal(await session.artwork(item), undefined);
+	faults.artStatus = 200;
+	assert.equal(await session.artwork(item), undefined, "not straight away");
+	t.mock.timers.tick(30_000);
+	assert.equal((await session.artwork(item))?.type, "image/png");
+	session.configure(undefined, undefined);
+});
+
+test("a change that arrives during the first load survives it", async () => {
+	const session = new Session(quiet);
+	faults.changeWhileLoading = true;
+	session.configure(base, "good");
+	await until(() => session.state === "live");
+	assert.equal(session.player("Office")?.volume_level, 77);
+	session.configure(undefined, undefined);
+});
+
+test("says when library items, favourites and everything after a reconnect need another look", async () => {
+	const session = new Session(quiet);
+	const seen: Array<string | undefined> = [];
+	session.on("library", (uri?: string) => seen.push(uri));
+	session.configure(base, "good");
+	await until(() => session.state === "live");
+	assert.deepEqual(seen, [undefined], "everything, on connecting");
+	for (const socket of sockets) for (const event of ["favorite_updated", "media_item_added"]) socket.send(JSON.stringify({ event, object_id: "library://track/9", data: {} }));
+	await until(() => seen.length === 3);
+	session.configure(undefined, undefined);
+});
+
+test("learns provider names that load after the connection", async () => {
+	const session = new Session(quiet);
+	const all = faults.providers;
+	faults.providers = [];
+	session.configure(base, "good");
+	await until(() => session.state === "live");
+	assert.equal(session.providers.size, 0);
+	faults.providers = all;
+	for (const socket of sockets) socket.send(JSON.stringify({ event: "providers_updated" }));
+	await until(() => session.providers.get("apple--1") === "Apple Music");
+	session.configure(undefined, undefined);
+});
+
+test("a connection lost while signing in counts as one failed attempt", async () => {
+	const warnings: string[] = [];
+	const session = new Session({ info: () => {}, warn: (message) => warnings.push(message) });
+	faults.closeOnAuth = true;
+	session.configure(base, "good");
+	await until(() => session.state === "offline");
+	faults.closeOnAuth = false;
+	assert.equal(warnings.length, 1);
+	const lost = Date.now();
+	await until(() => session.state === "live");
+	assert.ok(Date.now() - lost < 1700, "back after the first delay of a second");
 	session.configure(undefined, undefined);
 });
 

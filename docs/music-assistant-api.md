@@ -48,6 +48,10 @@ single message over about 4 MB. Found 30 Sep 2026: 3,000 tracks (5 MB) closed th
 `ws` package took it fine. Library lists are therefore fetched 500 at a time (about 0.6 MB
 per page for albums), which keeps every message well under.
 
+Library events name the library's copy of an item (`library://track/9`), while a queue names
+the streaming service's (`spotify--x://track/…`), so match neither by URI alone. From 2.11
+(schema 133) favourites are announced by `favorite_updated`, not `media_item_updated`.
+
 There's no application-level heartbeat. `time` (unauthenticated) returns the server's UTC
 timestamp and doubles as a liveness check and clock-offset measurement for progress bars.
 

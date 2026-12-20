@@ -52,7 +52,11 @@ found by mDNS later).
   Brennan's server in 2.5 s), server-side search in the media pickers, Power and Skip keys,
   and a set-level volume mode. Panels checked in Chrome against a stand-in for the Stream
   Deck app. 34 tests.
-- Brennan's server: Music Assistant 2.10.4 (schema 65), Home Assistant add-on,
+- 19 Dec 2026: 0.4.2. Keys froze for 11 hours after the server went silent: the heartbeat
+  closed its socket without telling the session. A second audit then ran the failure cases
+  against a fake server (silence, errors, restarts, changes mid-load) and fixed what that
+  turned up. Each has a test that fails on 0.4.1. 46 tests.
+- Brennan's server: Music Assistant 2.11.1 (schema 133, Dec 2026), Home Assistant add-on,
   `http://192.168.1.10:8095`. 17 players (Sonos, three sync groups), 98 playlists across
   Spotify, Apple Music, Plex and Music Assistant's own.
 

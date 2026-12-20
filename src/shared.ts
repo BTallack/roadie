@@ -134,7 +134,7 @@ export function connectionSummary(): string {
 	}
 }
 
-/** The queue id to play media on: the leader's, or the player's own when nothing's active. */
+/** The queue id to play media on: the active one, else the leader's, else the player's own. */
 export function targetQueue(player: Player): string {
-	return session.queueFor(player)?.queue_id ?? player.player_id;
+	return session.queueFor(player)?.queue_id ?? player.synced_to ?? player.active_group ?? player.player_id;
 }

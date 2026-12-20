@@ -150,6 +150,8 @@ export type EventType =
 	| "queue_items_updated"
 	| "queue_time_updated"
 	| "media_item_added"
+	| "favorite_updated"
+	| "providers_updated"
 	| "media_item_updated"
 	| "media_item_deleted"
 	| "auth_session"
